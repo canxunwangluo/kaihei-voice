@@ -2,6 +2,10 @@
 
 固定一个私人语音房间，管理员可管理多个频道。游客只需昵称和房间密码。Express 和 WebSocket 管理频道、用户及切换版本。P2P 使用 WebRTC Mesh，SFU 使用自建 LiveKit。两个模式共用麦克风和 coturn 临时凭证。
 
+## 界面预览
+
+![开黑语音大厅，左侧是语音频道，中间是成员列表，右侧是频道聊天](docs/images/room-preview.jpg)
+
 ## 开发
 
 需要 Node.js 24 和 pnpm。执行 `pnpm install`，设置下面的本地测试凭据，然后在两个终端分别运行 `pnpm dev:server` 和 `pnpm dev`。打开 `http://localhost:5173`，两个窗口即可测试 P2P。Vite 会代理 API 和 WebSocket。打开浏览器麦克风权限，两个窗口同用一台机器时建议戴耳机。
