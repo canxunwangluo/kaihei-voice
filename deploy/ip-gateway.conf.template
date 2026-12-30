@@ -1,0 +1,12 @@
+map $http_upgrade $kaihei_connection {
+    default upgrade;
+    '' close;
+}
+
+server {
+    listen 8443 ssl;
+    server_name ${PUBLIC_IP};
+    ssl_certificate /etc/letsencrypt/live/${PUBLIC_IP}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${PUBLIC_IP}/privkey.pem;
+    include /etc/nginx/kaihei-locations.conf;
+}

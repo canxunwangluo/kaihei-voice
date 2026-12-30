@@ -1,0 +1,14 @@
+services:
+  gateway:
+    image: ${NGINX_IMAGE:-nginx:1.28-alpine}
+    network_mode: host
+    environment:
+      PUBLIC_IP: ${PUBLIC_IP}
+    volumes:
+      - ./deploy/ip-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/kaihei-locations.conf:/etc/nginx/kaihei-locations.conf:ro
+      - ${LETSENCRYPT_DIR:?Set LETSENCRYPT_DIR for the IP gateway}:/etc/letsencrypt:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped

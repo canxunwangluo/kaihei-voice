@@ -1,0 +1,87 @@
+name: kaihei-voice
+services:
+  app:
+    build:
+      context: .
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:24-bookworm-slim}
+    network_mode: host
+    environment:
+      PORT: ${APP_PORT:-3010}
+      BIND_HOST: 127.0.0.1
+      TRUST_PROXY: loopback
+      APP_ORIGINS: ${APP_ORIGINS:?Set APP_ORIGINS in .env}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      ROOM_INITIAL_NAME: ${ROOM_INITIAL_NAME:-开黑小队}
+      ROOM_INITIAL_PASSWORD: ${ROOM_INITIAL_PASSWORD:-}
+      VOICE_DATA_FILE: /app/data/room.json
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?Set LIVEKIT_API_KEY in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?Set LIVEKIT_API_SECRET in .env}
+      LIVEKIT_INTERNAL_URL: http://127.0.0.1:7880
+      LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:?Set LIVEKIT_PUBLIC_URL in .env}
+      STUN_URLS: ${STUN_URLS:-}
+      TURN_URLS: ${TURN_URLS:?Set TURN_URLS in .env}
+      TURN_SECRET: ${TURN_SECRET:?Set TURN_SECRET in .env}
+    volumes:
+      - room-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + process.env.PORT + '/api/health').then(r => {if (!r.ok) process.exit(1)}).catch(() => process.exit(1))"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  livekit:
+    image: ${LIVEKIT_IMAGE:-livekit/livekit-server:v1.9.9}
+    network_mode: host
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        bind_addresses:
+          - "127.0.0.1"
+        rtc:
+          udp_port: 7882
+          tcp_port: 7881
+          use_external_ip: false
+          node_ip: "${PUBLIC_IP:?Set PUBLIC_IP in .env}"
+        keys:
+          "${LIVEKIT_API_KEY}": "${LIVEKIT_API_SECRET}"
+        room:
+          max_participants: 64
+          empty_timeout: 30
+          departure_timeout: 10
+    restart: unless-stopped
+  coturn:
+    image: ${COTURN_IMAGE:-coturn/coturn:4.7.0}
+    network_mode: host
+    command:
+      - "-n"
+      - "--listening-ip=${TURN_LOCAL_IP:?Set TURN_LOCAL_IP in .env}"
+      - "--relay-ip=${TURN_LOCAL_IP}"
+      - "--external-ip=${PUBLIC_IP}/${TURN_LOCAL_IP}"
+      - "--listening-port=3478"
+      - "--min-port=49160"
+      - "--max-port=49259"
+      - "--realm=${TURN_REALM:-voice.example.com}"
+      - "--fingerprint"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SECRET}"
+      - "--no-tls"
+      - "--no-dtls"
+      - "--no-cli"
+      - "--no-multicast-peers"
+      - "--no-tcp-relay"
+      - "--user-quota=24"
+      - "--total-quota=95"
+      - "--denied-peer-ip=0.0.0.0-0.255.255.255"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=100.64.0.0-100.127.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+      - "--denied-peer-ip=169.254.0.0-169.254.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--log-file=stdout"
+    restart: unless-stopped
+volumes:
+  room-data:

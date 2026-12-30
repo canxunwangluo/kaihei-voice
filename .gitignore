@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+.voice-data/
+private-access.txt
+previews/
+*.pem
+*.key
+*.log
