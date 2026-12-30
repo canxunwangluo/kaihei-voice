@@ -33,7 +33,6 @@ export class Call {
   private queue: SignalMessage[] = [];
   private retry?: number;
   private mediaRetry?: number;
-  private ping?: number;
   private statsTimer?: number;
   private readingStats = false;
   private connectTimeout?: number;
@@ -43,7 +42,6 @@ export class Call {
   private closed = false;
   private muted = false;
   private session = '';
-  private lastPong = 0;
   private testing = false;
   inputId = '';
   outputId = '';
@@ -219,12 +217,8 @@ export class Call {
     ws.onopen = () => {
       if (this.socket !== ws) return;
       this.send({ type: 'auth', session: this.session });
-      this.lastPong = performance.now();
-      this.ping = window.setInterval(() => {
-        const nonce = performance.now();
-        if (nonce - this.lastPong > 18_000) ws.close();
-        else this.send({ type: 'ping', nonce });
-      }, 4000);
+      // The server probes the native WebSocket. Background tab timers must
+      // not decide whether the signaling connection is alive.
     };
     ws.onmessage = event => {
       if (this.socket === ws && !this.closed) this.receive(JSON.parse(event.data) as ServerMessage);
@@ -232,7 +226,6 @@ export class Call {
     ws.onclose = event => {
       if (this.socket !== ws || this.closed) return;
       window.clearTimeout(this.connectTimeout);
-      window.clearInterval(this.ping);
       if (event.code === 4002 || event.code === 4003 || event.code === 1008) {
         this.end(event.code === 4002 ? '此会话已在另一个窗口打开' : '会话结束，请重新加入');
         return;
@@ -261,7 +254,6 @@ export class Call {
           this.mediaAttempts = 0;
           if (this.mic) this.audio.track(message.self, this.mic, true);
           this.mute(this.muted, !old);
-          this.send({ type: 'ping', nonce: performance.now() });
           this.events.status(old?.roomId !== undefined && old.roomId !== message.roomId
             ? '正在进入频道' : old ? '正在切换语音模式' : '正在建立语音');
           this.requestMedia();
@@ -277,9 +269,6 @@ export class Call {
         return;
       case 'media':
         if (message.epoch === this.state?.epoch && !this.mesh && !this.room) void this.openMedia(message, this.state);
-        return;
-      case 'pong':
-        this.lastPong = performance.now();
         return;
       case 'sfu-latencies':
         if (this.state?.mode === 'sfu' && this.state.epoch === message.epoch) this.events.sfuMetrics(message.members);
@@ -395,19 +384,18 @@ export class Call {
   }
 
   private end(message: string) {
-    this.close(false);
+    this.close('cleanup');
     this.events.ended(message);
   }
 
-  close(leave = true) {
+  close(reason: 'leave' | 'page-exit' | 'cleanup' = 'leave') {
     if (this.closed) return;
     this.closed = true;
-    if (leave && this.state) this.send({ type: 'leave' });
+    if (reason === 'leave' && this.state) this.send({ type: 'leave' });
     window.clearTimeout(this.retry);
     window.clearTimeout(this.connectTimeout);
-    window.clearInterval(this.ping);
     window.clearInterval(this.statsTimer);
-    this.socket?.close();
+    this.socket?.close(reason === 'page-exit' ? 4001 : undefined);
     this.clearMedia();
     this.rawMic?.stop();
     this.audio.close();

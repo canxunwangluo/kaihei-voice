@@ -6,7 +6,7 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 import { WebSocket, WebSocketServer } from 'ws';
-import { adminPasswordInput, channelInput, clientMessage, joinInput, loginInput, password, roomUpdate, type ChatMessage, type MediaLatency, type Member, type MemberLatencies, type Mode, type ServerMessage } from '../shared/protocol';
+import { adminPasswordInput, channelInput, clientMessage, joinInput, loginInput, password, roomUpdate, verifyInviteInput, type ChatMessage, type MediaLatency, type Member, type MemberLatencies, type Mode, type ServerMessage } from '../shared/protocol';
 import { load, newId, save, type RoomConfig } from './store';
 
 const env = process.env;
@@ -17,7 +17,7 @@ const defaultMode: Mode = livekit ? 'sfu' : 'p2p';
 const allowedOrigins = (env.APP_ORIGINS ?? 'http://localhost:5173,http://localhost:3000').split(',').map(s => s.trim());
 const PENDING_TTL = 30_000;
 const RESUME_TTL = 2 * 60_000;
-const PRESENCE_GRACE = 8000;
+const WINDOW_EXIT_GRACE = 8000;
 const ADMIN_TTL = 12 * 60 * 60_000;
 const COOKIE = 'kaihei_admin';
 const token = () => randomBytes(32).toString('base64url');
@@ -52,7 +52,6 @@ interface Seat extends Member {
   chatTimes: number[];
   adminKey?: string;
   present?: boolean;
-  presenceTimer?: NodeJS.Timeout;
   sfuLatency?: { epoch: number; connection: string; at: number; sample: MediaLatency };
 }
 interface RoomState {
@@ -130,7 +129,6 @@ function publishChat(room: RoomState, message: ChatMessage) {
 }
 
 function presence(seat: Seat, kind: 'join' | 'leave') {
-  clearTimeout(seat.presenceTimer);
   const joining = kind === 'join';
   if (Boolean(seat.present) === joining) return;
   seat.present = joining;
@@ -254,7 +252,7 @@ app.patch('/api/admin/room', async (req, res) => {
   if (!isAdmin(adminKeyOf(req.headers.cookie))) return res.status(403).json({ error: '管理员登录已过期' });
   commit({ ...config, name: input.data.name, passwordHash: hash ?? config.passwordHash });
   broadcastAll();
-  return res.json({ ok: true });
+  return res.json({ ok: true, invite: guestInvite });
 });
 app.post('/api/admin/channels', (req, res) => {
   const input = channelInput.safeParse(req.body);
@@ -285,10 +283,27 @@ app.delete('/api/admin/channels/:id', (req, res) => {
   if (channel.mode === 'sfu') retireSfu(sfuName(channel));
   return res.json({ ok: true });
 });
-app.post('/api/join', limiter(15), async (req, res) => {
+const guestPasswordLimiter = limiter(15);
+async function inviteForRoomPassword(value: string) {
+  const hash = config.passwordHash;
+  if (await bcrypt.compare(value, hash) && hash === config.passwordHash) return guestInvite;
+}
+
+app.post('/api/invite/verify', guestPasswordLimiter, async (req, res) => {
+  const input = verifyInviteInput.safeParse(req.body);
+  if (!input.success) return res.status(400).json({ error: '请检查房间密码格式' });
+  const seat = sessions.get(digest(input.data.session).toString('hex'));
+  if (!seat || !active(seat)) return res.status(403).json({ error: '请先加入语音房' });
+  const invite = await inviteForRoomPassword(input.data.password);
+  if (!invite) return res.status(401).json({ error: '房间密码错误' });
+  return res.json({ invite });
+});
+
+app.post('/api/join', guestPasswordLimiter, async (req, res) => {
   const input = joinInput.safeParse(req.body);
   if (!input.success) return res.status(400).json({ error: '请检查密码和昵称格式' });
   const adminKey = input.data.admin ? adminKeyOf(req.headers.cookie) : undefined;
+  let invite = guestInvite;
   if (input.data.admin) {
     if (!isAdmin(adminKey)) return res.status(403).json({ error: '请先登录管理员账号' });
     if (mustChangeAdminPassword()) return res.status(403).json({ error: '请先修改初始管理员密码' });
@@ -299,10 +314,11 @@ app.post('/api/join', limiter(15), async (req, res) => {
       return res.status(401).json({ error: '邀请链接已失效，请输入当前房间密码' });
     }
   } else {
-    const hash = config.passwordHash;
-    if (!input.data.password || !await bcrypt.compare(input.data.password, hash) || hash !== config.passwordHash) {
+    const verifiedInvite = input.data.password && await inviteForRoomPassword(input.data.password);
+    if (!verifiedInvite || verifiedInvite !== guestInvite) {
       return res.status(401).json({ error: '房间密码错误' });
     }
+    invite = verifiedInvite;
   }
   const room = [...rooms.values()].find(channel => channel.seats.size < capacity(channel));
   if (!room) return res.status(409).json({ error: '所有频道已满，请联系管理员扩容' });
@@ -313,7 +329,7 @@ app.post('/api/join', limiter(15), async (req, res) => {
   };
   sessions.set(seat.sessionKey, seat);
   room.seats.set(seat.id, seat);
-  return res.json({ session });
+  return res.json({ session, invite });
 });
 app.use('/api', (_req, res) => res.status(404).json({ error: '接口不存在' }));
 const webRoot = resolve('dist/web');
@@ -360,16 +376,14 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
     probe = undefined;
   });
   ws.on('error', () => ws.terminate());
-  ws.on('close', () => {
+  ws.on('close', code => {
     clearTimeout(deadline);
     clearInterval(heartbeat);
     if (seat?.socket !== ws) return;
     seat.socket = undefined;
-    seat.expires = Date.now() + RESUME_TTL;
-    const disconnectedSeat = seat;
-    disconnectedSeat.presenceTimer = setTimeout(() => {
-      if (!disconnectedSeat.socket) presence(disconnectedSeat, 'leave');
-    }, PRESENCE_GRACE).unref();
+    // A window exit gets a short grace period for refresh. Transport failures
+    // keep the session resumable without announcing a departure in chat.
+    seat.expires = Date.now() + (code === 4001 || code === 1001 ? WINDOW_EXIT_GRACE : RESUME_TTL);
     broadcastAll();
   });
   ws.on('message', async (raw, binary) => {
@@ -436,7 +450,7 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
           if (target.seats.size >= capacity(target)) return fail(target.mode === 'p2p' ? '该 P2P 频道已满，请联系管理员切换 SFU' : '该频道已满');
           if (room.mode === 'sfu') void livekit?.removeParticipant(sfuName(room), seat.id).catch(() => {});
           room.seats.delete(seat.id);
-          presence(seat, 'leave');
+          seat.present = false;
           seat.room = target;
           seat.connection = randomUUID();
           target.seats.set(seat.id, seat);

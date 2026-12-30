@@ -18,6 +18,7 @@ export const adminPasswordInput = z.strictObject({
   newPassword: credential.refine(value => value.length >= 12, '管理员新密码至少 12 个字符')
 });
 export const joinInput = z.strictObject({ password: password.optional(), invite: secret.optional(), nickname, admin: z.boolean().optional() });
+export const verifyInviteInput = z.strictObject({ session: secret, password });
 export const roomUpdate = z.strictObject({ name: title, password: password.optional() });
 export const channelInput = z.strictObject({ name: title });
 

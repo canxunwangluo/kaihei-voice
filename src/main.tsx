@@ -11,22 +11,39 @@ const fragment = new URLSearchParams(location.hash.slice(1));
 const initialPassword = fragment.get('p') ?? '';
 const initialInvite = fragment.get('i') ?? '';
 const sessionKey = 'kaihei.private.session';
+const rememberedPasswordKey = 'kaihei.admin.room-password';
 if (location.hash || location.pathname !== '/') history.replaceState(null, '', '/' + location.search);
 
-function link(invite: string) {
+function link(password: string) {
   const url = new URL('/', location.origin);
-  url.hash = new URLSearchParams({ i: invite }).toString();
+  url.hash = new URLSearchParams({ p: password }).toString();
   return url.href;
 }
 
 type Panel = 'help' | 'settings' | 'admin' | 'avatar' | 'invite';
-type Share = { url: string; result: 'waiting' | 'copied' | 'manual' };
+type Share = { url: string; invite: string; result?: 'waiting' | 'copied' | 'manual' };
+type InvitePassword = { password: string; invite: string };
+
+function readRememberedPassword(invite: string) {
+  try {
+    const saved: Partial<InvitePassword> | null = JSON.parse(localStorage.getItem(rememberedPasswordKey) ?? 'null');
+    // The server changes the invite value whenever the room password changes.
+    if (saved?.invite === invite && typeof saved.password === 'string') return saved.password;
+  } catch {
+    // Storage can be unavailable in private or restricted browser contexts.
+  }
+}
 
 function App() {
   const [page, setPage] = useState<'guest' | 'admin'>('guest');
   const [name, setName] = useState('开黑小队');
   const [panel, setPanel] = useState<Panel>();
   const [share, setShare] = useState<Share>();
+  const [sharePassword, setSharePassword] = useState('');
+  const [shareError, setShareError] = useState('');
+  const [verifyingShare, setVerifyingShare] = useState(false);
+  const passwordForInvite = useRef<InvitePassword | undefined>(undefined);
+  const inviteRequest = useRef(0);
   const [signedIn, setSignedIn] = useState(false);
   const [mustChangePassword, setMustChangePassword] = useState(false);
   const [username, setUsername] = useState('');
@@ -75,23 +92,63 @@ function App() {
   }, [messages]);
   useEffect(() => {
     // Keep an unexpected reload resumable, but stop playback and capture on page exit.
-    const hide = () => { call.current?.close(false); call.current = undefined; setState(undefined); };
+    const hide = () => { call.current?.close('page-exit'); call.current = undefined; setState(undefined); };
     window.addEventListener('pagehide', hide);
-    return () => { window.removeEventListener('pagehide', hide); call.current?.close(false); };
+    return () => { window.removeEventListener('pagehide', hide); call.current?.close('cleanup'); };
   }, []);
 
   function closePanel() {
+    inviteRequest.current++;
     setPanel(undefined);
     setShare(undefined);
+    setSharePassword('');
+    setShareError('');
+    setVerifyingShare(false);
   }
 
-  async function copyInvite(url: string) {
-    setShare({ url, result: 'waiting' });
-    setPanel('invite');
+  async function copyInvite(url: string, invite: string) {
+    const request = inviteRequest.current;
+    setShare({ url, invite, result: 'waiting' });
     let result: Share['result'] = 'copied';
     try { await navigator.clipboard.writeText(url); }
     catch { result = 'manual'; }
-    setShare(current => current?.url === url ? { url, result } : current);
+    if (request === inviteRequest.current) setShare({ url, invite, result });
+  }
+
+  function rememberPassword(password: string, invite: string) {
+    const saved = { password, invite };
+    passwordForInvite.current = saved;
+    try { localStorage.setItem(rememberedPasswordKey, JSON.stringify(saved)); }
+    catch { /* The password can still be reused during this visit. */ }
+  }
+
+  function openInvite(room: State) {
+    setPanel('invite');
+    const known = passwordForInvite.current;
+    const password = known?.invite === room.invite ? known.password : room.admin ? readRememberedPassword(room.invite) : undefined;
+    if (password) setShare({ url: link(password), invite: room.invite });
+  }
+
+  async function verifySharePassword(event: FormEvent) {
+    event.preventDefault();
+    if (verifyingShare) return;
+    const session = sessionStorage.getItem(sessionKey);
+    if (!session) { setShareError('请先加入语音房'); return; }
+    const request = inviteRequest.current;
+    setVerifyingShare(true);
+    setShareError('');
+    try {
+      const { invite } = await api<{ invite: string }>('/api/invite/verify', 'POST', { session, password: sharePassword });
+      if (request !== inviteRequest.current) return;
+      if (state?.admin) rememberPassword(sharePassword, invite);
+      else passwordForInvite.current = { password: sharePassword, invite };
+      setSharePassword('');
+      setShare({ url: link(sharePassword), invite });
+    } catch (reason) {
+      if (request === inviteRequest.current) setShareError(reason instanceof Error ? reason.message : '无法验证房间密码');
+    } finally {
+      if (request === inviteRequest.current) setVerifyingShare(false);
+    }
   }
 
   function changeVolume(member: string, value: number) {
@@ -116,6 +173,7 @@ function App() {
         chat: (incoming, replace) => setMessages(current => replace ? incoming : [...current, ...incoming].slice(-50)),
         ended: message => {
           sessionStorage.removeItem(sessionKey);
+          passwordForInvite.current = undefined;
           call.current = undefined;
           setState(undefined);
           setMessages([]);
@@ -128,9 +186,10 @@ function App() {
       await client.capture(localStorage.getItem(inputKey) ?? '', localStorage.getItem(outputKey) ?? '');
       let session = resume ? sessionStorage.getItem(sessionKey) : null;
       if (!session) {
-        session = (await api<{ session: string }>('/api/join', 'POST', {
-          nickname, ...(page === 'admin' ? { admin: true } : autoInvite && initialInvite ? { invite: initialInvite } : { password })
-        })).session;
+        const credentials = page === 'admin' ? { admin: true } : autoInvite && initialInvite ? { invite: initialInvite } : { password };
+        const joined = await api<{ session: string; invite: string }>('/api/join', 'POST', { nickname, ...credentials });
+        session = joined.session;
+        if (credentials.password) passwordForInvite.current = { password: credentials.password, invite: joined.invite };
       }
       sessionStorage.setItem(sessionKey, session);
       localStorage.setItem('kaihei.nickname', nickname.trim());
@@ -138,7 +197,7 @@ function App() {
       client.mute(muted);
       client.start(session);
     } catch (reason) {
-      client?.close(false);
+      client?.close('cleanup');
       setAutoInvite(false);
       setError(reason instanceof Error ? reason.message : '无法加入房间');
     } finally {
@@ -176,6 +235,7 @@ function App() {
     call.current?.close();
     call.current = undefined;
     sessionStorage.removeItem(sessionKey);
+    passwordForInvite.current = undefined;
     setState(undefined);
     setStatus('');
     setNotice('');
@@ -209,10 +269,11 @@ function App() {
     <span role={error ? 'alert' : 'status'}>{error || notice}</span>
     <button type="button" className="text-button" aria-label="关闭提示" onClick={() => { setError(''); setNotice(''); }}>×</button>
   </div>;
+  const brand = <><span className="mark" aria-hidden="true">◖◗</span><span>{name}<small>私人语音室</small></span></>;
 
   return <main>
     <header className="top">
-      <a href="/" className="brand" aria-label="开黑语音首页"><span className="mark" aria-hidden="true">◖◗</span><span>{name}<small>私人语音室</small></span></a>
+      {state || busy || status ? <div className="brand">{brand}</div> : <a href="/" className="brand" aria-label="开黑语音首页">{brand}</a>}
       {!state && <button type="button" className="text-button" aria-haspopup="dialog" onClick={() => setPanel('help')}>帮助</button>}
     </header>
     {state ? <div className="workspace">
@@ -242,7 +303,7 @@ function App() {
         <div className="bar room-actions">
           {blocked && <button className="primary" onClick={() => void call.current?.unlock()}>启用声音</button>}
           {state.admin && <button type="button" aria-haspopup="dialog" onClick={() => setPanel('admin')}>管理</button>}
-          <button type="button" aria-haspopup="dialog" onClick={() => void copyInvite(link(state.invite))}>邀请</button>
+          <button type="button" aria-haspopup="dialog" onClick={() => openInvite(state)}>邀请</button>
           <button type="button" aria-haspopup="dialog" onClick={() => setPanel('help')}>帮助</button>
           <button type="button" onClick={leave}>离开</button>
         </div>
@@ -297,7 +358,7 @@ function App() {
               <div className="chat-meta"><strong>{message.nickname}</strong>{time}</div>
               <p>{message.text}</p>
             </li> : <li key={message.id} className="system-line">
-              {time}<span>{message.nickname}{message.kind === 'join' ? '加入了' : '离开了'}{message.channel}</span>
+              {time}<span>{message.nickname}{message.kind === 'join' ? `加入了${message.channel}` : '离开了房间'}</span>
             </li>;
           })}
         </ul>
@@ -338,13 +399,21 @@ function App() {
     {self && panel === 'avatar' && <AvatarDialog seed={self.avatar} name={self.nickname}
       shuffle={() => call.current?.send({ type: 'avatar' })} close={closePanel} />}
     {panel === 'help' && <Popup title="帮助" close={closePanel}><FAQ /></Popup>}
-    {state && panel === 'invite' && share && <Popup title="邀请好友" close={closePanel} narrow>
-      <div className="share-result" role="status">{share.result === 'copied' ? '复制成功' : share.result === 'manual' ? '请手动复制链接' : '正在复制…'}</div>
-      <p className="muted">好友打开链接，只填昵称即可加入。</p>
-      <div className="share-link">
-        <label>邀请链接<input readOnly value={share.url} onFocus={e => e.currentTarget.select()} /></label>
-        <button type="button" className="primary" onClick={() => void copyInvite(share.url)}>复制</button>
-      </div>
+    {state && panel === 'invite' && <Popup title="邀请好友" close={closePanel} narrow>
+      {share?.invite === state.invite ? <>
+        {share.result && <div className="share-result" role="status">{share.result === 'copied' ? '复制成功' : share.result === 'manual' ? '请手动复制链接' : '正在复制…'}</div>}
+        <p className="muted">链接包含访客密码。好友打开后只填昵称即可加入。</p>
+        <div className="share-link">
+          <label>邀请链接<input readOnly value={share.url} onFocus={e => e.currentTarget.select()} /></label>
+          <button type="button" className="primary" disabled={share.result === 'waiting'} onClick={() => void copyInvite(share.url, share.invite)}>复制</button>
+        </div>
+      </> : <form onSubmit={verifySharePassword}>
+        <p className="muted">{state.admin ? '输入当前访客密码。此浏览器会记住密码，下次可直接复制邀请链接。' : '输入当前访客密码，生成带密码的邀请链接。'}</p>
+        <label>访客密码<input required type="password" autoComplete="off" minLength={6} maxLength={72}
+          value={sharePassword} onChange={event => setSharePassword(event.target.value)} disabled={verifyingShare} /></label>
+        {shareError && <p role="alert">{shareError}</p>}
+        <button type="submit" className="primary" disabled={verifyingShare}>生成链接</button>
+      </form>}
     </Popup>}
     {state && panel === 'settings' && call.current && <Popup title="语音设置" close={closePanel}>
       <DeviceSettings call={call.current} />
@@ -352,6 +421,7 @@ function App() {
     {state?.admin && panel === 'admin' && <Popup title="房间管理" close={closePanel}>
       {toast}
       <AdminPanel state={state} mode={mode => { setError(''); call.current?.admin({ type: 'mode', mode }); }}
+        passwordSaved={rememberPassword}
         report={(message, success) => { setError(success ? '' : message); setNotice(success ? message : ''); }} />
     </Popup>}
     {panel !== 'admin' && toast}

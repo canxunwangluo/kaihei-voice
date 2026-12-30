@@ -161,13 +161,18 @@ try {
   if (process.env.SMOKE_EXPECT_DEFAULT) assert.equal(initialMode, process.env.SMOKE_EXPECT_DEFAULT);
   await admin.getByRole('button', { name: '邀请', exact: true }).click();
   const share = admin.getByRole('dialog', { name: '邀请好友' });
-  await share.getByText('复制成功', { exact: true }).waitFor();
-  const invite = new URL(await admin.evaluate(() => navigator.clipboard.readText()));
-  assert.equal(await share.getByLabel('邀请链接').inputValue(), invite.href);
+  await share.getByLabel('访客密码').fill(roomPassword + '-wrong');
+  await share.getByRole('button', { name: '生成链接' }).click();
+  await share.getByRole('alert').getByText('房间密码错误').waitFor();
+  await share.getByLabel('访客密码').fill(roomPassword);
+  await share.getByRole('button', { name: '生成链接' }).click();
+  const invite = new URL(await share.getByLabel('邀请链接').inputValue());
+  assert.equal(await share.getByText('复制成功', { exact: true }).count(), 0);
   await share.getByRole('button', { name: '复制', exact: true }).click();
   await share.getByText('复制成功', { exact: true }).waitFor();
-  assert.match(new URLSearchParams(invite.hash.slice(1)).get('i') ?? '', /^[A-Za-z0-9_-]{43}$/);
-  assert.equal(invite.href.includes(roomPassword), false);
+  const firstCopiedInvite = invite.href;
+  assert.equal(await admin.evaluate(() => navigator.clipboard.readText()), firstCopiedInvite);
+  assert.equal(new URLSearchParams(invite.hash.slice(1)).get('p'), roomPassword);
   await share.getByRole('button', { name: '关闭', exact: true }).click();
   if (relay) invite.search = relay;
   await guest.goto(invite.href);
@@ -192,6 +197,11 @@ try {
   }
   const joined = admin.locator('.system-line').filter({ hasText: '队友加入了大厅' });
   await joined.last().waitFor();
+  const guestDeparture = admin.locator('.system-line').filter({ hasText: '队友离开了房间' });
+  await guest.locator('.brand').click();
+  await admin.bringToFront();
+  await guest.getByRole('heading', { name: '大厅' }).waitFor();
+  assert.equal(await guestDeparture.count(), 0);
   assert.match(await joined.last().locator('time').innerText(), /^\d{2}:\d{2}:\d{2}$/);
   await admin.waitForFunction(() => window.__voiceTestTones >= 2);
   assert.equal(await guest.getByRole('button', { name: '切换到 SFU' }).count(), 0);
@@ -210,6 +220,7 @@ try {
   });
   await guest.getByRole('button', { name: '邀请', exact: true }).click();
   const fallback = guest.getByRole('dialog', { name: '邀请好友' });
+  await fallback.getByRole('button', { name: '复制', exact: true }).click();
   await fallback.getByText('请手动复制链接').waitFor();
   assert.equal(new URL(await fallback.getByLabel('邀请链接').inputValue()).hash, invite.hash);
   await fallback.getByRole('button', { name: '关闭', exact: true }).click();
@@ -236,7 +247,8 @@ try {
   if (process.env.SMOKE_EXPECT_DEFAULT) {
     assert.equal((await guest.locator('.room-title .mode').innerText()).trim(), process.env.SMOKE_EXPECT_DEFAULT);
   }
-  await admin.locator('.system-line').filter({ hasText: '队友离开了大厅' }).last().waitFor();
+  await admin.locator('.channel-list button').filter({ hasText: channelName }).locator('small').getByText('1').waitFor();
+  assert.equal(await guestDeparture.count(), 0);
   await guestChannels.getByRole('button', { name: /大厅/ }).click();
   await guest.getByRole('heading', { name: '大厅' }).waitFor();
   const channelRow = admin.locator('.manage-channels li').filter({ hasText: channelName });
@@ -313,6 +325,47 @@ try {
   const help = admin.getByRole('dialog', { name: '帮助' });
   await help.getByText('P2P 直连失败或一直重连怎么办？').waitFor();
   await help.getByRole('button', { name: '关闭', exact: true }).click();
+  const updatedPassword = 'new-guest+&#测试';
+  await admin.getByRole('button', { name: '管理', exact: true }).click();
+  await management.getByLabel('新房间密码').fill(updatedPassword);
+  await management.getByRole('button', { name: '保存房间' }).click();
+  await management.getByText('房间设置已保存').waitFor();
+  await management.getByRole('button', { name: '关闭', exact: true }).click();
+  await admin.getByRole('button', { name: '邀请', exact: true }).click();
+  const updatedInvite = new URL(await share.getByLabel('邀请链接').inputValue());
+  assert.equal(await share.getByText('复制成功', { exact: true }).count(), 0);
+  assert.equal(await admin.evaluate(() => navigator.clipboard.readText()), firstCopiedInvite);
+  assert.equal(new URLSearchParams(updatedInvite.hash.slice(1)).get('p'), updatedPassword);
+  assert.equal((await guest.request.post(origin + '/api/join', {
+    data: { nickname: '旧密码检查', password: roomPassword }
+  })).status(), 401);
+  await share.getByRole('button', { name: '关闭', exact: true }).click();
+  await admin.reload();
+  await admin.getByRole('button', { name: '恢复上次会话' }).click();
+  await admin.getByRole('button', { name: '管理', exact: true }).waitFor();
+  await admin.getByRole('button', { name: '邀请', exact: true }).click();
+  await share.getByRole('button', { name: '复制', exact: true }).click();
+  await share.getByText('复制成功', { exact: true }).waitFor();
+  assert.equal(await admin.evaluate(() => navigator.clipboard.readText()), updatedInvite.href);
+  await share.getByRole('button', { name: '关闭', exact: true }).click();
+  await guest.goto(origin);
+  await guest.getByLabel('昵称').fill('新密码访客');
+  await guest.getByLabel('房间密码', { exact: true }).fill(updatedPassword);
+  await guest.getByRole('button', { name: '加入语音' }).click();
+  await guest.getByRole('heading', { name: '大厅' }).waitFor();
+  console.log('修改房间密码后旧密码失效，新密码可手动进房，管理员刷新后可直接复制新链接');
+  const newGuestDeparture = admin.locator('.system-line').filter({ hasText: '新密码访客离开了房间' });
+  await guest.getByRole('button', { name: '离开', exact: true }).click();
+  await newGuestDeparture.waitFor();
+  assert.equal(await newGuestDeparture.count(), 1);
+  await guest.getByLabel('昵称').fill('关闭窗口访客');
+  await guest.getByRole('button', { name: '加入语音' }).click();
+  await guest.getByRole('heading', { name: '大厅' }).waitFor();
+  await guest.close({ runBeforeUnload: true });
+  const closedGuestDeparture = admin.locator('.system-line').filter({ hasText: '关闭窗口访客离开了房间' });
+  await closedGuestDeparture.waitFor({ timeout: 16_000 });
+  assert.equal(await closedGuestDeparture.count(), 1);
+  console.log('点击标题、切换窗口和频道未误报离开，主动退出和关闭窗口各提示一次');
   await admin.setViewportSize({ width: 390, height: 844 });
   assert.equal(await admin.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
   await admin.getByRole('button', { name: '离开', exact: true }).click();

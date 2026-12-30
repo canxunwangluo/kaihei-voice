@@ -126,10 +126,11 @@ export function AdminPasswordForm({ report, complete }: {
   </form>;
 }
 
-export function AdminPanel({ state, mode, report }: {
+export function AdminPanel({ state, mode, report, passwordSaved }: {
   state: State;
   mode: (mode: State['mode']) => void;
   report: (message: string, success?: boolean) => void;
+  passwordSaved: (password: string, invite: string) => void;
 }) {
   const [name, setName] = useState(state.name);
   const [password, setPassword] = useState('');
@@ -150,7 +151,8 @@ export function AdminPanel({ state, mode, report }: {
   function saveRoom(event: FormEvent) {
     event.preventDefault();
     void update(async () => {
-      await api('/api/admin/room', 'PATCH', { name, password: password || undefined });
+      const result = await api<{ invite: string }>('/api/admin/room', 'PATCH', { name, password: password || undefined });
+      if (password) passwordSaved(password, result.invite);
       setPassword('');
     }, '房间设置已保存');
   }

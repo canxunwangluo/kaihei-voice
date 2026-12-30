@@ -6,6 +6,18 @@
 
 ![开黑语音大厅，左侧是语音频道，中间是成员列表，右侧是频道聊天](docs/images/room-preview.jpg)
 
+## Docker 快速安装
+
+在装好 Docker Engine 和 Compose 的 Linux 服务器上执行以下命令。用自己的域名、公网 IPv4 和网卡 IPv4 替换示例参数。公网 IPv4 直接绑定在网卡上时，可省略最后一个参数。
+
+```bash
+git clone https://github.com/canxunwangluo/kaihei-voice.git
+cd kaihei-voice
+bash deploy/install.sh voice.example.com 203.0.113.10 10.0.0.10
+```
+
+脚本生成 `.env` 和随机初始密码，再启动应用、LiveKit 和 coturn。用宝塔部署时，继续按 [宝塔安装及反代教程](docs/baota.md) 配置域名、HTTPS 和端口。自管 Nginx 可使用下方的 Linux 部署配置。
+
 ## 开发
 
 需要 Node.js 24 和 pnpm。执行 `pnpm install`，设置下面的本地测试凭据，然后在两个终端分别运行 `pnpm dev:server` 和 `pnpm dev`。打开 `http://localhost:5173`，两个窗口即可测试 P2P。Vite 会代理 API 和 WebSocket。打开浏览器麦克风权限，两个窗口同用一台机器时建议戴耳机。
@@ -62,7 +74,7 @@ LIVEKIT_API_SECRET=secret
 
 - 永久房间的名称、bcrypt 密码哈希和频道列表写入 `room-data` Docker volume。备份时保留该卷。首次初始化后可以清除 `ROOM_INITIAL_PASSWORD`；后续在管理页面更新密码。不要使用 `docker compose down -v` 做日常更新。
 - 管理员通过账号密码登录。公网发布前，在私有网络完成首次改密，或用 `ADMIN_PASSWORD` / 单引号包裹的 `ADMIN_PASSWORD_HASH` 配置强初始密码。网页修改后的密码哈希保存在数据卷中，优先于首次部署配置。改密码会撤销其他管理员登录，房间密码保持不变。
-- 进房后点击「邀请」会复制免输密码的链接，形如 `https://voice.example.com/#i=邀请凭据`。旧的 `#p=房间密码` 链接仍可用。浏览器读取后清理地址栏。更改房间密码会让旧链接失效。已在线的成员可以继续当前会话。
+- 进房后点击「邀请」会显示形如 `https://voice.example.com/#p=房间密码` 的链接，点击「复制」可将链接写入剪贴板。好友打开后只填昵称即可加入。管理员保存或验证访客密码后，当前浏览器会记住密码，刷新后也能直接打开链接弹窗。其他浏览器首次分享需输入一次当前访客密码。链接本身包含访客密码，浏览器读取后会清理地址栏。更改房间密码会让旧密码和带旧密码的链接失效。已在线的成员可以继续当前会话。
 - 邀请链接使用当前页面的域名、协议和端口。用自定义域名部署时，请配置 HTTPS、Nginx 的 `server_name` 以及 `APP_ORIGINS`。如果同时保留两个访问地址，`APP_ORIGINS` 中用逗号分隔。设置完用域名打开页面，再点「邀请」，就会复制域名链接。
 - 加入接口验证密码并颁发随机房间会话。会话需要先通过 HTTPS 登录，随后通过 WSS 首条消息认证。信令发送者由后端会话绑定，客户端提交的目标只能是当前房间成员。
 - 每个频道有自己的模式和聊天记录。配置 LiveKit 后，首次初始化的大厅和新建频道默认使用 SFU。未配置 LiveKit 的本地实例默认使用 P2P。已保存的频道模式在重启后保留。模式切换增加 epoch，浏览器丢弃旧版本信令，关闭旧连接并重用麦克风。P2P 满额为 6，SFU 上限为 64。SFU 踢人会换到新 epoch，原有 LiveKit token 无法访问新频道实例。知道共享密码的人仍可用新会话加入。
