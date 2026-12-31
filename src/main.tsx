@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Call, type State } from './call';
 import { DeviceSettings, inputKey, outputKey } from './devices';
-import type { ChatMessage, MemberLatencies } from '../shared/protocol';
+import type { ChannelMember, ChatMessage, MemberLatencies } from '../shared/protocol';
 import { AdminPanel, AdminPasswordForm, api, Avatar, AvatarDialog, FAQ, Icon, Latency, Popup } from './room-ui';
 import type { MediaMetrics } from './media-latency';
 import './style.css';
@@ -11,6 +11,8 @@ const fragment = new URLSearchParams(location.hash.slice(1));
 const initialPassword = fragment.get('p') ?? '';
 const initialInvite = fragment.get('i') ?? '';
 const sessionKey = 'kaihei.private.session';
+const avatarKey = 'kaihei.avatar';
+const nicknameKey = 'kaihei.nickname';
 const rememberedPasswordKey = 'kaihei.admin.room-password';
 if (location.hash || location.pathname !== '/') history.replaceState(null, '', '/' + location.search);
 
@@ -50,8 +52,9 @@ function App() {
   const [loginPassword, setLoginPassword] = useState('');
   const [password, setPassword] = useState(initialPassword);
   const [autoInvite, setAutoInvite] = useState(Boolean(initialPassword || initialInvite));
-  const [nickname, setNickname] = useState(localStorage.getItem('kaihei.nickname') ?? '');
+  const [nickname, setNickname] = useState(localStorage.getItem(nicknameKey) ?? '');
   const [state, setState] = useState<State>();
+  const [channelMembers, setChannelMembers] = useState(new Map<string, ChannelMember[] | undefined>());
   const [metrics, setMetrics] = useState<MediaMetrics>({ peers: {} });
   const [sfuMetrics, setSfuMetrics] = useState<MemberLatencies>({});
   const [status, setStatus] = useState('');
@@ -70,6 +73,8 @@ function App() {
   const lastVolumes = useRef<Record<string, number>>({});
   const chatFeed = useRef<HTMLUListElement>(null);
   const self = state?.members.find(member => member.id === state.self);
+  const savedAvatar = self?.avatar;
+  const savedNickname = self?.nickname;
   const others = state?.members.filter(member => member.id !== state.self) ?? [];
   const orderedMembers = self ? [self, ...others] : others;
 
@@ -87,6 +92,15 @@ function App() {
     }).catch(() => {});
   }, []);
   useEffect(() => { call.current?.mute(muted); }, [muted]);
+  useEffect(() => { document.title = name; }, [name]);
+  useEffect(() => {
+    if (savedAvatar) localStorage.setItem(avatarKey, savedAvatar);
+  }, [savedAvatar]);
+  useEffect(() => {
+    if (!savedNickname) return;
+    setNickname(savedNickname);
+    localStorage.setItem(nicknameKey, savedNickname);
+  }, [savedNickname]);
   useEffect(() => {
     if (chatFeed.current) chatFeed.current.scrollTop = chatFeed.current.scrollHeight;
   }, [messages]);
@@ -168,14 +182,24 @@ function App() {
     let client: Call | undefined;
     try {
       client = new Call({
-        state: next => { setState(next); setName(next.name); }, status: setStatus, speaking: setTalking, blocked: setBlocked,
+        state: next => {
+          setState(next);
+          setName(next.name);
+          setChannelMembers(current => {
+            const remaining = [...current].filter(([id]) => next.channels.some(channel => channel.id === id));
+            return remaining.length === current.size ? current : new Map(remaining);
+          });
+        }, status: setStatus, speaking: setTalking, blocked: setBlocked,
         error: setError, metrics: setMetrics, sfuMetrics: setSfuMetrics,
         chat: (incoming, replace) => setMessages(current => replace ? incoming : [...current, ...incoming].slice(-50)),
+        channelMembers: (channel, members) => setChannelMembers(current => current.has(channel)
+          ? new Map(current).set(channel, members) : current),
         ended: message => {
           sessionStorage.removeItem(sessionKey);
           passwordForInvite.current = undefined;
           call.current = undefined;
           setState(undefined);
+          setChannelMembers(new Map());
           setMessages([]);
           setDraft('');
           closePanel();
@@ -187,12 +211,13 @@ function App() {
       let session = resume ? sessionStorage.getItem(sessionKey) : null;
       if (!session) {
         const credentials = page === 'admin' ? { admin: true } : autoInvite && initialInvite ? { invite: initialInvite } : { password };
-        const joined = await api<{ session: string; invite: string }>('/api/join', 'POST', { nickname, ...credentials });
+        const cachedAvatar = localStorage.getItem(avatarKey);
+        const avatar = cachedAvatar && /^[A-Za-z0-9_-]{12}$/.test(cachedAvatar) ? cachedAvatar : undefined;
+        const joined = await api<{ session: string; invite: string }>('/api/join', 'POST', { nickname, avatar, ...credentials });
         session = joined.session;
         if (credentials.password) passwordForInvite.current = { password: credentials.password, invite: joined.invite };
       }
       sessionStorage.setItem(sessionKey, session);
-      localStorage.setItem('kaihei.nickname', nickname.trim());
       call.current = client;
       client.mute(muted);
       client.start(session);
@@ -237,6 +262,7 @@ function App() {
     sessionStorage.removeItem(sessionKey);
     passwordForInvite.current = undefined;
     setState(undefined);
+    setChannelMembers(new Map());
     setStatus('');
     setNotice('');
     setError('');
@@ -279,11 +305,38 @@ function App() {
     {state ? <div className="workspace">
       <nav className="panel channels" aria-label="语音频道">
         <h2>语音频道</h2>
-        <div className="channel-list">{state.channels.map(channel => <button key={channel.id} type="button"
-          aria-current={channel.id === state.roomId ? 'true' : undefined}
-          onClick={() => { setError(''); setManage(undefined); call.current?.send({ type: 'move', channel: channel.id }); }}>
-          <span className="channel-icon" aria-hidden="true">◖))</span><strong>{channel.name}</strong><small>{channel.count}</small>
-        </button>)}</div>
+        <div className="channel-list">{state.channels.map(channel => {
+          const current = channel.id === state.roomId;
+          const expanded = channelMembers.has(channel.id);
+          const members = current ? orderedMembers : channelMembers.get(channel.id);
+          const rosterId = `channel-members-${channel.id}`;
+          return <div key={channel.id}>
+            <div className="channel-row" data-current={current || undefined}>
+              <button type="button" className="channel-expand" aria-expanded={expanded} aria-controls={rosterId}
+                aria-label={`${expanded ? '收起' : '展开'}${channel.name}成员`}
+                onClick={() => {
+                  setChannelMembers(previous => {
+                    const next = new Map(previous);
+                    if (expanded) next.delete(channel.id);
+                    else next.set(channel.id, undefined);
+                    return next;
+                  });
+                  call.current?.watchChannel(channel.id, !expanded);
+                }} />
+              <button type="button" className="channel-join" aria-current={current ? 'true' : undefined}
+                onClick={() => { setError(''); setManage(undefined); call.current?.send({ type: 'move', channel: channel.id }); }}>
+                <span className="channel-icon" aria-hidden="true">◖))</span><strong>{channel.name}</strong><small>{channel.count}</small>
+              </button>
+            </div>
+            <ul id={rosterId} className="channel-member-list" hidden={!expanded}>
+              {expanded && (!members?.length
+                ? <li className="muted">{members ? '暂无成员' : '正在加载…'}</li>
+                : members.map(member => <li key={member.id}>
+                  <Avatar seed={member.avatar} /><span>{member.nickname}{member.id === state.self ? '（我）' : ''}</span>
+                </li>))}
+            </ul>
+          </div>;
+        })}</div>
         <div className="identity">{self && <button type="button" className="avatar-button" aria-label="我的头像" aria-haspopup="dialog"
           onClick={() => setPanel('avatar')}><Avatar seed={self.avatar} /></button>}
           <div className="person"><strong>{self?.nickname}</strong><span>{state.admin ? '管理员' : '访客'}</span></div>
@@ -397,7 +450,8 @@ function App() {
       {status && <p className="status" role="status">{status}</p>}
     </section>}
     {self && panel === 'avatar' && <AvatarDialog seed={self.avatar} name={self.nickname}
-      shuffle={() => call.current?.send({ type: 'avatar' })} close={closePanel} />}
+      shuffle={() => call.current?.send({ type: 'avatar' })}
+      rename={nickname => call.current?.send({ type: 'rename', nickname })} close={closePanel} />}
     {panel === 'help' && <Popup title="帮助" close={closePanel}><FAQ /></Popup>}
     {state && panel === 'invite' && <Popup title="邀请好友" close={closePanel} narrow>
       {share?.invite === state.invite ? <>

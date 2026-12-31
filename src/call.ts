@@ -1,8 +1,10 @@
 import { ConnectionState, Room, RoomEvent, Track } from 'livekit-client';
-import type { ChatMessage, ClientMessage, MemberLatencies, ServerMessage, Signal } from '../shared/protocol';
-import { AudioOutput } from './audio';
+import type { ChannelMember, ChatMessage, ClientMessage, MemberLatencies, ServerMessage, Signal } from '../shared/protocol';
+import { AudioOutput, type NoiseSuppression } from './audio';
 import { Mesh } from './mesh';
 import { selectedPath, type MediaLatency, type MediaMetrics } from './media-latency';
+
+const noiseKey = 'kaihei.mic.noise-suppression';
 
 export type State = Extract<ServerMessage, { type: 'state' }>;
 type Media = Extract<ServerMessage, { type: 'media' }>;
@@ -15,6 +17,7 @@ interface CallEvents {
   error: (message: string) => void;
   ended: (message: string) => void;
   chat: (messages: ChatMessage[], replace: boolean) => void;
+  channelMembers: (channel: string, members: ChannelMember[]) => void;
   metrics: (metrics: MediaMetrics) => void;
   sfuMetrics: (members: MemberLatencies) => void;
 }
@@ -30,6 +33,7 @@ export class Call {
   private sfuMic?: MediaStreamTrack;
   private sfuRelayOnly = false;
   private readonly sfuTracks = new Map<string, MediaStreamTrack>();
+  private readonly watchedChannels = new Set<string>();
   private queue: SignalMessage[] = [];
   private retry?: number;
   private mediaRetry?: number;
@@ -43,21 +47,24 @@ export class Call {
   private muted = false;
   private session = '';
   private testing = false;
+  noiseSuppression: NoiseSuppression;
   inputId = '';
   outputId = '';
 
   constructor(private readonly events: CallEvents) {
     this.audio = new AudioOutput(events.speaking, events.blocked);
+    const saved = localStorage.getItem(noiseKey);
+    this.noiseSuppression = saved === 'off' || (saved === 'strong' && this.audio.canUseStrongSuppression) ? saved : 'standard';
   }
 
   async capture(inputId = '', outputId = '') {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('麦克风需要 HTTPS 或 localhost');
     // Both calls start during the join-button gesture, including on iOS Safari.
     void this.unlock();
-    try { await this.changeInput(inputId); }
+    try { await this.captureInput(inputId); }
     catch (error) {
       if (!inputId || this.closed) throw error;
-      await this.changeInput('');
+      await this.captureInput('');
     }
     if (outputId && this.audio.canChooseOutput) {
       try { await this.changeOutput(outputId); }
@@ -65,10 +72,25 @@ export class Call {
     }
   }
 
-  async changeInput(id: string) {
+  private async captureInput(id: string) {
+    try { await this.changeInput(id); }
+    catch (error) {
+      if (this.closed || this.noiseSuppression !== 'strong') throw error;
+      await this.changeInput(id, 'standard');
+      this.events.error('强力降噪加载失败，已使用标准降噪');
+    }
+  }
+
+  async changeNoiseSuppression(suppression: NoiseSuppression) {
+    if (suppression === this.noiseSuppression) return;
+    await this.changeInput(this.inputId, suppression);
+    localStorage.setItem(noiseKey, suppression);
+  }
+
+  async changeInput(id: string, suppression = this.noiseSuppression) {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1,
+        echoCancellation: true, noiseSuppression: suppression === 'standard', autoGainControl: true, channelCount: 1,
         ...(id ? { deviceId: { exact: id } } : {})
       }
     }).catch(() => { throw new Error('无法使用麦克风，请检查浏览器权限与输入设备'); });
@@ -79,14 +101,20 @@ export class Call {
     }
     track.enabled = false;
     let processed: MediaStreamTrack;
-    try { processed = this.audio.processMic(track); }
+    try { processed = await this.audio.processMic(track, suppression); }
     catch (error) { track.stop(); throw error; }
+    if (this.closed) {
+      track.stop();
+      processed.stop();
+      throw new Error('麦克风已关闭');
+    }
     processed.enabled = false;
     this.stopMicTest();
     const old = this.rawMic;
     this.rawMic = track;
     this.mic = processed;
     this.inputId = id;
+    this.noiseSuppression = suppression;
     if (old) {
       old.onended = null;
       old.stop();
@@ -111,12 +139,12 @@ export class Call {
   }
 
   async startMicTest(playback: boolean) {
-    if (!this.rawMic || this.closed) return;
+    if (!this.mic || this.closed) return;
     await this.audio.unlock();
-    if (!this.rawMic || this.closed) return;
+    if (!this.mic || this.closed) return;
     this.testing = true;
     this.mute(this.muted);
-    this.audio.testInput(this.rawMic, playback);
+    this.audio.testInput(this.mic, playback);
   }
 
   stopMicTest() {
@@ -194,6 +222,12 @@ export class Call {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message));
   }
 
+  watchChannel(channel: string, open: boolean) {
+    if (open) this.watchedChannels.add(channel);
+    else this.watchedChannels.delete(channel);
+    if (this.state) this.send({ type: 'watch-channel', channel, open });
+  }
+
   admin(action: { type: 'mode'; mode: State['mode'] } | { type: 'kick'; target: string }) {
     if (this.state?.admin) this.send(action);
   }
@@ -202,7 +236,7 @@ export class Call {
     this.muted = muted;
     const silent = muted || this.testing;
     if (this.mic) this.mic.enabled = !silent && Boolean(this.state);
-    if (this.rawMic) this.rawMic.enabled = !silent && Boolean(this.state);
+    if (this.rawMic) this.rawMic.enabled = this.testing || (!silent && Boolean(this.state));
     if (this.sfuMic) this.sfuMic.enabled = !silent;
     if (update && this.state) this.send({ type: 'mute', muted: silent });
   }
@@ -246,6 +280,10 @@ export class Call {
         const old = this.state;
         if (old?.roomId === message.roomId && message.epoch < old.epoch) return;
         this.state = message;
+        for (const channel of this.watchedChannels) {
+          if (!message.channels.some(item => item.id === channel)) this.watchedChannels.delete(channel);
+          else if (!old) this.send({ type: 'watch-channel', channel, open: true });
+        }
         this.events.state(message);
         window.clearTimeout(this.connectTimeout);
         this.attempts = 0;
@@ -272,6 +310,9 @@ export class Call {
         return;
       case 'sfu-latencies':
         if (this.state?.mode === 'sfu' && this.state.epoch === message.epoch) this.events.sfuMetrics(message.members);
+        return;
+      case 'channel-members':
+        if (this.watchedChannels.has(message.channel)) this.events.channelMembers(message.channel, message.members);
         return;
       case 'chat':
         if (message.message.kind !== 'text' && message.message.author !== this.state?.self) {

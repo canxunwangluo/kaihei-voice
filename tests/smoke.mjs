@@ -197,6 +197,12 @@ try {
   }
   const joined = admin.locator('.system-line').filter({ hasText: '队友加入了大厅' });
   await joined.last().waitFor();
+  const adminChannels = admin.getByRole('navigation', { name: '语音频道' });
+  assert.equal(await adminChannels.locator('.channel-member-list:visible').count(), 0);
+  await adminChannels.getByRole('button', { name: '展开大厅成员' }).click();
+  await adminChannels.locator('.channel-member-list:visible').getByText('队友', { exact: true }).waitFor();
+  await adminChannels.getByRole('button', { name: '收起大厅成员' }).click();
+  assert.equal(await adminChannels.locator('.channel-member-list:visible').count(), 0);
   const guestDeparture = admin.locator('.system-line').filter({ hasText: '队友离开了房间' });
   await guest.locator('.brand').click();
   await admin.bringToFront();
@@ -232,28 +238,45 @@ try {
   const profile = guest.getByRole('dialog', { name: '我的头像' });
   await profile.getByRole('button', { name: '更换随机头像' }).click();
   await guest.waitForFunction(previous => document.querySelector('.identity img')?.getAttribute('src') !== previous, initialPortrait);
+  const savedPortrait = await portrait.getAttribute('src');
+  await profile.getByLabel('昵称', { exact: true }).fill('新的队友');
+  await profile.getByRole('button', { name: '保存昵称' }).click();
+  await admin.locator('.members').getByText('新的队友', { exact: true }).waitFor();
+  await guest.waitForFunction(() => localStorage.getItem('kaihei.nickname') === '新的队友');
+  await profile.getByLabel('昵称', { exact: true }).fill('队友');
+  await profile.getByRole('button', { name: '保存昵称' }).click();
+  await admin.locator('.members').getByText('队友', { exact: true }).waitFor();
   await guest.keyboard.press('Escape');
   await profile.waitFor({ state: 'hidden' });
   const channelName = `测试频道 ${Date.now().toString(36)}`;
+  const management = admin.getByRole('dialog', { name: '房间管理' });
   await admin.getByRole('button', { name: '管理', exact: true }).click();
   await admin.getByLabel('新频道名称').fill(channelName);
   await admin.getByRole('button', { name: '创建频道' }).click();
   const toast = admin.locator('.toast').filter({ hasText: '频道已经创建' });
   await toast.waitFor();
   assert.equal(await toast.evaluate(element => getComputedStyle(element).position), 'fixed');
+  await management.getByRole('button', { name: '关闭', exact: true }).click();
   const guestChannels = guest.getByRole('navigation', { name: '语音频道' });
-  await guestChannels.getByRole('button', { name: new RegExp(channelName) }).click();
+  await guestChannels.locator('.channel-join').filter({ hasText: channelName }).click();
   await guest.getByRole('heading', { name: channelName }).waitFor();
   if (process.env.SMOKE_EXPECT_DEFAULT) {
     assert.equal((await guest.locator('.room-title .mode').innerText()).trim(), process.env.SMOKE_EXPECT_DEFAULT);
   }
   await admin.locator('.channel-list button').filter({ hasText: channelName }).locator('small').getByText('1').waitFor();
+  assert.equal(await guestChannels.locator('.channel-member-list:visible').count(), 0);
+  await adminChannels.getByRole('button', { name: `展开${channelName}成员`, exact: true }).click();
+  const viewedRoster = adminChannels.locator('.channel-member-list:visible');
+  await viewedRoster.getByText('队友', { exact: true }).waitFor();
+  await admin.getByRole('heading', { name: '大厅' }).waitFor();
   assert.equal(await guestDeparture.count(), 0);
-  await guestChannels.getByRole('button', { name: /大厅/ }).click();
+  await guestChannels.locator('.channel-join').filter({ hasText: '大厅' }).click();
   await guest.getByRole('heading', { name: '大厅' }).waitFor();
+  await viewedRoster.getByText('暂无成员', { exact: true }).waitFor();
+  await adminChannels.getByRole('button', { name: `收起${channelName}成员`, exact: true }).click();
+  await admin.getByRole('button', { name: '管理', exact: true }).click();
   const channelRow = admin.locator('.manage-channels li').filter({ hasText: channelName });
   await channelRow.getByRole('button', { name: '改名' }).click();
-  const management = admin.getByRole('dialog', { name: '房间管理' });
   await management.getByLabel('频道名称', { exact: true }).fill(channelName + ' 已改名');
   await management.getByRole('button', { name: '保存名称' }).click();
   const renamed = admin.locator('.manage-channels li').filter({ hasText: channelName + ' 已改名' });
@@ -302,7 +325,19 @@ try {
   await sounds.uncheck();
   assert.equal(await admin.evaluate(() => localStorage.getItem('kaihei.sounds.presence')), 'off');
   await sounds.check();
+  const noise = settings.getByRole('combobox', { name: '麦克风降噪' });
+  assert.equal(await noise.inputValue(), 'standard');
+  await noise.selectOption('off');
+  await admin.waitForFunction(() => localStorage.getItem('kaihei.mic.noise-suppression') === 'off');
+  const wasmResponse = admin.waitForResponse(response => /rnnoise[^/]*\.wasm$/.test(response.url()) && response.ok());
+  await noise.selectOption('strong');
+  await wasmResponse;
+  await admin.waitForFunction(() => localStorage.getItem('kaihei.mic.noise-suppression') === 'strong');
+  await admin.getByRole('button', { name: '本地回听', exact: true }).click();
+  await admin.waitForFunction(() => document.querySelector('meter')?.value > 0.0001);
+  await admin.getByRole('button', { name: '停止回听' }).click();
   await settings.getByRole('button', { name: '关闭', exact: true }).click();
+  await checkPair(initialMode);
   console.log('频道进出提示音和时间、麦克风增益及独立的扬声器总音量通过');
 
   if (process.env.SMOKE_SFU === '1') {
@@ -317,6 +352,7 @@ try {
   await guest.reload();
   await guest.getByRole('button', { name: '恢复上次会话' }).click();
   await checkPair(initialMode);
+  assert.equal(await portrait.getAttribute('src'), savedPortrait);
   if (process.env.SMOKE_NO_CHAT_WRITE !== '1') await guest.getByText(text, { exact: true }).waitFor();
   await admin.getByRole('button', { name: '移出', exact: true }).click();
   await admin.getByRole('button', { name: '确认', exact: true }).click();
@@ -327,9 +363,12 @@ try {
   await help.getByRole('button', { name: '关闭', exact: true }).click();
   const updatedPassword = 'new-guest+&#测试';
   await admin.getByRole('button', { name: '管理', exact: true }).click();
+  const newRoomTitle = '新的房间名称';
+  await management.getByLabel('房间名称', { exact: true }).fill(newRoomTitle);
   await management.getByLabel('新房间密码').fill(updatedPassword);
   await management.getByRole('button', { name: '保存房间' }).click();
   await management.getByText('房间设置已保存').waitFor();
+  await admin.waitForFunction(title => document.title === title, newRoomTitle);
   await management.getByRole('button', { name: '关闭', exact: true }).click();
   await admin.getByRole('button', { name: '邀请', exact: true }).click();
   const updatedInvite = new URL(await share.getByLabel('邀请链接').inputValue());
@@ -343,6 +382,9 @@ try {
   await admin.reload();
   await admin.getByRole('button', { name: '恢复上次会话' }).click();
   await admin.getByRole('button', { name: '管理', exact: true }).waitFor();
+  await admin.getByRole('button', { name: '语音设置', exact: true }).click();
+  assert.equal(await admin.getByRole('combobox', { name: '麦克风降噪' }).inputValue(), 'strong');
+  await admin.getByRole('dialog', { name: '语音设置' }).getByRole('button', { name: '关闭', exact: true }).click();
   await admin.getByRole('button', { name: '邀请', exact: true }).click();
   await share.getByRole('button', { name: '复制', exact: true }).click();
   await share.getByText('复制成功', { exact: true }).waitFor();
@@ -350,9 +392,11 @@ try {
   await share.getByRole('button', { name: '关闭', exact: true }).click();
   await guest.goto(origin);
   await guest.getByLabel('昵称').fill('新密码访客');
+  await guest.waitForFunction(title => document.title === title, newRoomTitle);
   await guest.getByLabel('房间密码', { exact: true }).fill(updatedPassword);
   await guest.getByRole('button', { name: '加入语音' }).click();
   await guest.getByRole('heading', { name: '大厅' }).waitFor();
+  assert.equal(await portrait.getAttribute('src'), savedPortrait);
   console.log('修改房间密码后旧密码失效，新密码可手动进房，管理员刷新后可直接复制新链接');
   const newGuestDeparture = admin.locator('.system-line').filter({ hasText: '新密码访客离开了房间' });
   await guest.getByRole('button', { name: '离开', exact: true }).click();

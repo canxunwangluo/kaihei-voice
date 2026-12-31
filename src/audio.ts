@@ -10,6 +10,16 @@ interface Source {
 type SinkContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 type SinkElement = HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
 
+export type NoiseSuppression = 'off' | 'standard' | 'strong';
+type Denoiser = AudioWorkletNode & { destroy(): void };
+
+function audioContext(): SinkContext {
+  // RNNoise operates at 48 kHz. Keep default-device playback available in
+  // browsers that cannot create a context at that rate.
+  try { return new AudioContext({ sampleRate: 48000 }); }
+  catch { return new AudioContext(); }
+}
+
 function storedGain(key: string) {
   const raw = localStorage.getItem(key);
   const value = raw === null ? 1 : Number(raw);
@@ -17,7 +27,7 @@ function storedGain(key: string) {
 }
 
 export class AudioOutput {
-  private readonly ctx: SinkContext = new AudioContext();
+  private readonly ctx = audioContext();
   private readonly bus = this.ctx.createGain();
   private readonly sources = new Map<string, Source>();
   private readonly volumes = new Map<string, number>();
@@ -25,8 +35,9 @@ export class AudioOutput {
   private last = '';
   private sink?: SinkElement;
   private stream?: MediaStreamAudioDestinationNode;
-  private monitor?: { track: MediaStreamTrack; meter: AnalyserNode; node: MediaStreamAudioSourceNode; input: GainNode; gain: GainNode; samples: Float32Array<ArrayBuffer> };
-  private micGraph?: { node: MediaStreamAudioSourceNode; gain: GainNode; track: MediaStreamTrack };
+  private monitor?: { track: MediaStreamTrack; meter: AnalyserNode; node: MediaStreamAudioSourceNode; gain: GainNode; samples: Float32Array<ArrayBuffer> };
+  private micGraph?: { node: MediaStreamAudioSourceNode; gain: GainNode; track: MediaStreamTrack; denoiser?: Denoiser };
+  private worklet?: Promise<() => Denoiser>;
   inputGain = storedGain('kaihei.gain.input');
   outputGain = storedGain('kaihei.gain.output');
   presenceSounds = localStorage.getItem('kaihei.sounds.presence') !== 'off';
@@ -104,21 +115,38 @@ export class AudioOutput {
     this.stream = undefined;
   }
 
-  processMic(raw: MediaStreamTrack) {
+  get canUseStrongSuppression() {
+    return this.ctx.sampleRate === 48000 && Boolean(this.ctx.audioWorklet) && typeof WebAssembly === 'object';
+  }
+
+  async processMic(raw: MediaStreamTrack, suppression: NoiseSuppression) {
+    let denoiser: Denoiser | undefined;
+    if (suppression === 'strong') {
+      if (!this.canUseStrongSuppression) throw new Error('浏览器不支持强力降噪');
+      this.worklet ??= import('./noise-suppression').then(module => module.prepareDenoiser(this.ctx))
+        .catch(error => { this.worklet = undefined; throw error; });
+      const createDenoiser = await this.worklet;
+      if (this.ctx.state === 'closed') throw new Error('麦克风已关闭');
+      denoiser = createDenoiser();
+    }
     const node = this.ctx.createMediaStreamSource(new MediaStream([raw]));
     const gain = this.ctx.createGain();
     const output = this.ctx.createMediaStreamDestination();
     output.channelCount = 1;
     gain.gain.value = this.inputGain;
-    node.connect(gain).connect(output);
+    if (denoiser) node.connect(denoiser).connect(gain);
+    else node.connect(gain);
+    gain.connect(output);
     const track = output.stream.getAudioTracks()[0];
     this.clearMic();
-    this.micGraph = { node, gain, track };
+    this.micGraph = { node, gain, track, denoiser };
     return track;
   }
 
   private clearMic() {
     this.micGraph?.node.disconnect();
+    this.micGraph?.denoiser?.disconnect();
+    this.micGraph?.denoiser?.destroy();
     this.micGraph?.gain.disconnect();
     this.micGraph?.track.stop();
     this.micGraph = undefined;
@@ -127,7 +155,6 @@ export class AudioOutput {
   setInputGain(value: number) {
     this.inputGain = value;
     this.micGraph?.gain.gain.setTargetAtTime(value, this.ctx.currentTime, 0.02);
-    this.monitor?.input.gain.setTargetAtTime(value, this.ctx.currentTime, 0.02);
     localStorage.setItem('kaihei.gain.input', String(value));
   }
 
@@ -171,14 +198,12 @@ export class AudioOutput {
     const track = mic.clone();
     track.enabled = true;
     const node = this.ctx.createMediaStreamSource(new MediaStream([track]));
-    const input = this.ctx.createGain();
-    input.gain.value = this.inputGain;
     const meter = this.ctx.createAnalyser();
     meter.fftSize = 512;
     const gain = this.ctx.createGain();
     gain.gain.value = playback ? 0.45 : 0;
-    node.connect(input).connect(meter).connect(gain).connect(this.bus);
-    this.monitor = { track, node, input, meter, gain, samples: new Float32Array(meter.fftSize) };
+    node.connect(meter).connect(gain).connect(this.bus);
+    this.monitor = { track, node, meter, gain, samples: new Float32Array(meter.fftSize) };
   }
 
   testLevel() {
@@ -193,7 +218,6 @@ export class AudioOutput {
   stopTest() {
     this.monitor?.track.stop();
     this.monitor?.node.disconnect();
-    this.monitor?.input.disconnect();
     this.monitor?.meter.disconnect();
     this.monitor?.gain.disconnect();
     this.monitor = undefined;

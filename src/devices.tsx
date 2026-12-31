@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Call } from './call';
+import type { NoiseSuppression } from './audio';
 
 type OutputPicker = MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
 export const inputKey = 'kaihei.device.input';
@@ -12,6 +13,7 @@ export function DeviceSettings({ call }: { call: Call }) {
   const [inputGain, setInputGain] = useState(call.audio.inputGain);
   const [outputGain, setOutputGain] = useState(call.audio.outputGain);
   const [presenceSounds, setPresenceSounds] = useState(call.audio.presenceSounds);
+  const [noiseSuppression, setNoiseSuppression] = useState(call.noiseSuppression);
   const [busy, setBusy] = useState(false);
   const [test, setTest] = useState<'meter' | 'monitor'>();
   const [level, setLevel] = useState(0);
@@ -103,6 +105,19 @@ export function DeviceSettings({ call }: { call: Call }) {
         void run(() => selectOutput(id), '无法使用此输出设备，请检查浏览器权限');
       }}>{options('audiooutput', output)}</select></label>
     </div>
+    <label>麦克风降噪<select value={noiseSuppression} disabled={busy} onChange={event => {
+      const mode = event.target.value as NoiseSuppression;
+      stopTest();
+      void run(async () => {
+        await call.changeNoiseSuppression(mode);
+        if (live.current) setNoiseSuppression(call.noiseSuppression);
+      }, '降噪切换失败，麦克风仍使用原设置');
+    }}>
+      <option value="off">关闭</option>
+      <option value="standard">标准</option>
+      <option value="strong" disabled={!call.audio.canUseStrongSuppression}>强力（RNNoise）</option>
+    </select></label>
+    {!call.audio.canUseStrongSuppression && <p className="muted">此浏览器可使用标准降噪。</p>}
     {!call.audio.canChooseOutput && <p className="muted">此浏览器使用系统默认输出，请在系统设置中切换扬声器或耳机。</p>}
     {call.audio.canChooseOutput && typeof media.selectAudioOutput === 'function' && <button type="button" className="text-button" disabled={busy}
       onClick={() => void run(async () => {

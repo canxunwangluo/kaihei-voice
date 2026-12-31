@@ -20,7 +20,7 @@ bash deploy/install.sh voice.example.com 203.0.113.10 10.0.0.10
 
 脚本会生成 `.env`，自动创建独立的管理员密码、房间密码和服务密钥，再启动三个容器。在宝塔文件管理中打开 `/opt/kaihei-voice/.env`，查看 `ADMIN_USERNAME`、`ADMIN_PASSWORD` 和 `ROOM_INITIAL_PASSWORD`。把这两个密码分别用于管理员登录和访客进房。
 
-也可以下载 [GitHub Releases](https://github.com/canxunwangluo/kaihei-voice/releases) 的源码压缩包，用宝塔解压到服务器，进入包含 `docker-compose.yml` 的目录后执行同一条安装命令。已有 `.env` 的安装直接执行 `bash deploy/install.sh`，脚本会读取现有配置。
+也可以在 [GitHub 仓库](https://github.com/canxunwangluo/kaihei-voice) 点击 **Code → Download ZIP**，用宝塔解压到服务器，进入包含 `docker-compose.yml` 的目录后执行同一条安装命令。已有 `.env` 的安装直接执行 `bash deploy/install.sh`，脚本会读取现有配置。
 
 ```bash
 curl -fsS http://127.0.0.1:3010/api/health
@@ -97,6 +97,7 @@ curl -fsS https://voice.example.com/lk/
 | 遇到的问题 | 检查方法 |
 |---|---|
 | 首页返回 502 | 检查 `docker compose ps` 和本机 `3010/api/health` |
+| 构建时出现 `EAI_AGAIN registry.npmjs.org` | 检查 Docker 构建环境能否解析并访问 npm 仓库。浏览器侧的反代配置不会影响这一步。 |
 | 页面能开却进不了房 | 检查 `.env` 的 `APP_ORIGINS` 是否等于实际 HTTPS 地址，浏览器开发者工具中 `/signal` 是否握手成功 |
 | SFU 一直连接中 | 检查 `/lk/`、`LIVEKIT_PUBLIC_URL=wss://你的域名/lk`，以及 7881/TCP 和 7882/UDP |
 | 跨网络 P2P 无声 | 检查 TURN 入口和 UDP 中继段，以及 `TURN_LOCAL_IP` 是否为网卡 IPv4 |

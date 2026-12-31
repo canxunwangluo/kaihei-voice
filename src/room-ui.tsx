@@ -59,14 +59,23 @@ export function Popup({ title, children, close, narrow = false }: {
   </dialog>;
 }
 
-export function AvatarDialog({ seed, name, shuffle, close }: {
-  seed: string; name: string; shuffle: () => void; close: () => void;
+export function AvatarDialog({ seed, name, shuffle, rename, close }: {
+  seed: string; name: string; shuffle: () => void; rename: (name: string) => void; close: () => void;
 }) {
+  const [draft, setDraft] = useState(name);
+  const nickname = draft.trim();
   return <Popup title="我的头像" close={close} narrow>
     <div className="profile-preview">
-      <Avatar seed={seed} /><strong>{name}</strong>
+      <Avatar seed={seed} />
       <button type="button" className="primary" onClick={shuffle}>更换随机头像</button>
     </div>
+    <form className="profile-nickname" onSubmit={event => {
+      event.preventDefault();
+      if (nickname && nickname !== name) rename(nickname);
+    }}>
+      <label>昵称<input value={draft} onChange={event => setDraft(event.target.value)} required maxLength={24} autoComplete="nickname" /></label>
+      <button type="submit" className="primary" disabled={!nickname || nickname === name}>保存昵称</button>
+    </form>
   </Popup>;
 }
 

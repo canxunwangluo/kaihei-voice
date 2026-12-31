@@ -2,7 +2,8 @@ import { z } from 'zod';
 
 export const mode = z.enum(['p2p', 'sfu']);
 export type Mode = z.infer<typeof mode>;
-export const roomId = z.string().regex(/^[A-Za-z0-9_-]{12}$/);
+const shortId = z.string().regex(/^[A-Za-z0-9_-]{12}$/);
+export const roomId = shortId;
 const memberId = z.uuid();
 const secret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const credential = z.string().min(1).max(72).refine(
@@ -17,7 +18,9 @@ export const adminPasswordInput = z.strictObject({
   currentPassword: credential,
   newPassword: credential.refine(value => value.length >= 12, '管理员新密码至少 12 个字符')
 });
-export const joinInput = z.strictObject({ password: password.optional(), invite: secret.optional(), nickname, admin: z.boolean().optional() });
+export const joinInput = z.strictObject({
+  password: password.optional(), invite: secret.optional(), nickname, avatar: shortId.optional(), admin: z.boolean().optional()
+});
 export const verifyInviteInput = z.strictObject({ session: secret, password });
 export const roomUpdate = z.strictObject({ name: title, password: password.optional() });
 export const channelInput = z.strictObject({ name: title });
@@ -50,7 +53,9 @@ export const clientMessage = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('mode'), mode }),
   z.strictObject({ type: z.literal('kick'), target: memberId }),
   z.strictObject({ type: z.literal('move'), channel: roomId }),
+  z.strictObject({ type: z.literal('watch-channel'), channel: roomId, open: z.boolean() }),
   z.strictObject({ type: z.literal('avatar') }),
+  z.strictObject({ type: z.literal('rename'), nickname }),
   z.strictObject({
     type: z.literal('signal'), target: memberId, targetConnection: z.uuid(), epoch,
     payload: z.union([z.strictObject({ description }), z.strictObject({ candidate })])
@@ -71,6 +76,7 @@ export interface Channel {
   mode: Mode;
   count: number;
 }
+export type ChannelMember = Pick<Member, 'id' | 'nickname' | 'avatar'>;
 interface ChatEntry {
   id: string;
   author: string;
@@ -87,6 +93,7 @@ export type ServerMessage =
   | { type: 'media'; epoch: number; iceServers: RTCIceServer[]; url?: string; token?: string }
   | { type: 'pong'; nonce: number }
   | { type: 'sfu-latencies'; epoch: number; members: MemberLatencies }
+  | { type: 'channel-members'; channel: string; members: ChannelMember[] }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'chatHistory'; messages: ChatMessage[] }
   | { type: 'error' | 'ended'; message: string };

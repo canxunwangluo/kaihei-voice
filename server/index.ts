@@ -61,9 +61,10 @@ interface RoomState {
   epoch: number;
   seats: Map<string, Seat>;
   chat: ChatMessage[];
+  watchers: Set<WebSocket>;
 }
 const makeChannel = (channel: RoomConfig['channels'][number]): RoomState => ({
-  ...channel, epoch: ++revision, seats: new Map(), chat: []
+  ...channel, epoch: ++revision, seats: new Map(), chat: [], watchers: new Set()
 });
 const rooms = new Map(config.channels.map(channel => [channel.id, makeChannel(channel)]));
 const sessions = new Map<string, Seat>();
@@ -112,7 +113,19 @@ function broadcastAll() {
   for (const room of rooms.values()) broadcast(room);
 }
 
+function channelMembers(room: RoomState): Extract<ServerMessage, { type: 'channel-members' }> {
+  const members = activeSeats(room).map(({ id, nickname, avatar }) => ({ id, nickname, avatar }));
+  return { type: 'channel-members', channel: room.id, members };
+}
+
+function publishChannelMembers(room: RoomState) {
+  if (!room.watchers.size) return;
+  const message = channelMembers(room);
+  for (const watcher of room.watchers) send(watcher, message);
+}
+
 function forget(seat: Seat, message?: string) {
+  const wasActive = active(seat);
   seat.room.seats.delete(seat.id);
   sessions.delete(seat.sessionKey);
   presence(seat, 'leave');
@@ -120,6 +133,7 @@ function forget(seat: Seat, message?: string) {
   seat.socket = undefined;
   if (message) send(socket, { type: 'ended', message });
   socket?.close(4003, 'session ended');
+  if (wasActive) publishChannelMembers(seat.room);
 }
 
 function publishChat(room: RoomState, message: ChatMessage) {
@@ -170,7 +184,7 @@ if (env.TRUST_PROXY) app.set('trust proxy', env.TRUST_PROXY);
 app.use((_req, res, next) => {
   res.set({ 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
     'Permissions-Policy': 'microphone=(self), speaker-selection=(self), camera=()',
-    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" });
   next();
 });
 app.use('/api', express.json({ limit: '4kb' }), (req, res, next) => {
@@ -325,7 +339,7 @@ app.post('/api/join', guestPasswordLimiter, async (req, res) => {
   const session = token();
   const seat: Seat = {
     id: randomUUID(), connection: '', sessionKey: digest(session).toString('hex'),
-    nickname: input.data.nickname, avatar: newId(), muted: true, room, expires: Date.now() + PENDING_TTL, chatTimes: [], adminKey
+    nickname: input.data.nickname, avatar: input.data.avatar ?? newId(), muted: true, room, expires: Date.now() + PENDING_TTL, chatTimes: [], adminKey
   };
   sessions.set(seat.sessionKey, seat);
   room.seats.set(seat.id, seat);
@@ -379,12 +393,14 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
   ws.on('close', code => {
     clearTimeout(deadline);
     clearInterval(heartbeat);
+    for (const room of rooms.values()) room.watchers.delete(ws);
     if (seat?.socket !== ws) return;
     seat.socket = undefined;
     // A window exit gets a short grace period for refresh. Transport failures
     // keep the session resumable without announcing a departure in chat.
     seat.expires = Date.now() + (code === 4001 || code === 1001 ? WINDOW_EXIT_GRACE : RESUME_TTL);
     broadcastAll();
+    publishChannelMembers(seat.room);
   });
   ws.on('message', async (raw, binary) => {
     if (Date.now() - windowStart >= 1000) {
@@ -410,6 +426,7 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
         seat = found;
         clearTimeout(deadline);
         broadcastAll();
+        publishChannelMembers(found.room);
         send(ws, { type: 'chatHistory', messages: found.room.chat });
         presence(found, 'join');
         ping();
@@ -443,7 +460,26 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
           return broadcastAll();
         case 'avatar':
           seat.avatar = newId();
+          publishChannelMembers(room);
           return broadcast(room);
+        case 'rename':
+          if (seat.nickname !== msg.nickname) {
+            seat.nickname = msg.nickname;
+            broadcast(room);
+            publishChannelMembers(room);
+          }
+          return;
+        case 'watch-channel': {
+          const target = rooms.get(msg.channel);
+          if (!target) return;
+          if (msg.open) {
+            target.watchers.add(ws);
+            send(ws, channelMembers(target));
+          } else {
+            target.watchers.delete(ws);
+          }
+          return;
+        }
         case 'move': {
           const target = rooms.get(msg.channel);
           if (!target || target === room) return;
@@ -456,6 +492,8 @@ wss.on('connection', (ws: WebSocket, cookieKey?: string) => {
           target.seats.set(seat.id, seat);
           lastMedia = 0;
           broadcastAll();
+          publishChannelMembers(room);
+          publishChannelMembers(target);
           send(ws, { type: 'chatHistory', messages: target.chat });
           presence(seat, 'join');
           return;
